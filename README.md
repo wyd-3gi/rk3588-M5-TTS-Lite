@@ -11,7 +11,7 @@
 | `rk3588-M5-TTS-Lite` | Demo 源码，包含导出脚本、板端 C 程序和 Backbone 构建源码 |
 | `rknn-2.5.1.zip` | 包含 Python 3.8 的 Linux x86_64 Toolkit wheel，以及 Linux AArch64 和 Android arm64-v8a 的 Runtime |
 
-主机需要 Git、`unzip`、Python 3.10、Python 3.8 及两个版本的 `venv` 模块。模型导出走 CPU。板端需要 Linux AArch64、可访问的 RKNPU 设备，以及可安装构建依赖的环境。第一次部署需要下载模型和 Cargo 依赖，建议主机预留至少 8 GiB 磁盘空间，板端预留至少 3 GiB。完成编译和拷贝后，板端合成可离线运行，无需 Python。
+主机需要 Git、`unzip`、Python 3.10、Python 3.8 及两个版本的 `venv` 模块。onnx模型导出走 CPU。板端需要 Linux AArch64、可访问的 RKNPU 设备，以及可安装构建依赖的环境。第一次部署需要下载模型和 Cargo 依赖，建议主机预留至少 8 GiB 磁盘空间，板端预留至少 3 GiB。完成编译和拷贝后，板端合成可离线运行，无需 Python。
 
 以下命令在**主机**执行。从存放交付文件的目录开始。
 
@@ -47,7 +47,7 @@ python3.8 -m venv .venv-rknn
 
 ## 2. 在主机下载源码和原始权重
 
-Backbone、embedding 和 tokenizer 从 ASLP-lab 的原始 VoiceClone 权重导出。Depth 加载 ZY-2012 公开 PyTorch checkpoint 中的 `decoder.*`，构建三层、FFN 宽度 1024 的学生模型，再导出 ONNX 并转换 RKNN。Codec 使用 ASLP-lab 官方 ONNX 中的 encoder 和缓存版 decoder。Lite 权重仓库名称含 `.AXERA`，从中只下载 PyTorch 权重文件，主机转换和板端运行均无需爱芯 SDK、Pulsar2 或 `.axmodel`。
+Backbone、embedding 和 tokenizer 从 ASLP-lab 的原始 VoiceClone 权重导出。Depth 加载 ZY-2012 公开 PyTorch checkpoint 中的 `decoder.*`，构建三层、FFN 宽度 1024 的学生模型，再导出 ONNX 并转换 RKNN。Codec 使用 ASLP-lab 官方 ONNX 中的 encoder 和缓存版 decoder。
 
 | 下载项 | 所需文件 | 来源 |
 | --- | --- | --- |
@@ -116,7 +116,7 @@ ls -lh assets/{depth_frame.rknn,codec_phase.rknn,voice.bin,tokenizer.json,\
 text_embeddings.f32,codec_rope.f32,log_noise.f32}
 ```
 
-转换脚本会启用对应的三核、布局和融合规则，检查模型包含交付 Runtime 提供的融合内核。Depth 使用 16 段 C8 采样融合，Codec 使用 29 段 C8 Snake、反卷积三核和 Split 视图。两条转换命令应正常退出。
+
 
 ### 4.1 准备多个音色
 
@@ -256,10 +256,10 @@ taskset -c 4-7 ./build/m5_tts assets "$RUNNER" assets/voices/speaker_b.bin \
 
 本轮从第 2 节固定的发布版本取出三层 Depth 参数，并与本次导出使用的缓存逐字节核对。主机使用 Python 3.10、PyTorch 2.8.0 CPU 和 ONNX 1.18.0 重新导出模型，在 Conda `rk2` 的 Python 3.8 环境中使用与交付包一致的 Toolkit 2.5.1 转换。新导出的 Lite ONNX 与之前验收的 Lite ONNX 逐字节一致。另用六组真实 hidden 回放，ONNX 适配前后的码本和 embedding 均逐字节一致。
 
-| 转换产物 | 大小 | 转换日志中的融合结果 |
-| --- | ---: | --- |
-| `depth_frame.rknn` | 129.09 MiB | 16 段 FP16 TopK 采样融合 |
-| `codec_phase.rknn` | 231.73 MiB | 29 段保留 FP16 舍入顺序的 Snake 融合 |
+| 转换产物 | 大小 |
+| --- | ---: |
+| `depth_frame.rknn` | 129.09 MiB |
+| `codec_phase.rknn` | 231.73 MiB |
 
 ### 8.2 板端测试条件
 
@@ -318,3 +318,7 @@ taskset -c 4-7 ./build/m5_tts assets "$RUNNER" assets/voices/speaker_b.bin \
 | 长句 | 3 / 67 | 4.48% | 0.489 | 0.556 |
 
 本次三个 WAV 与此前同一音色、同一种子的三层 Lite 验收 WAV 逐字节一致。与五层 VoiceClone 的 ASR 转写也一致，长句 ASR 将“刚停”转写为“缸亭”，将“面包香”转写为“面包箱”。三处均为同音字，未检出增字或漏字。Lite 的三个样本音色余弦均低于五层版，中句差值最大，约 0.117。音色余弦为自动指标，主观自然度需通过试听判断。
+
+### 8.7 问题反馈
+
+如有疑问或遇到 Bug，可通过 Redmine 向 Rockchip 提交问题。
