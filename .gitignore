@@ -1,6 +1,7 @@
 /build/
 /assets/
 /sdk/
+/rknn-2.5.1.zip
 /.venv-rknn/
 __pycache__/
 target/

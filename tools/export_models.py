@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Export Lite Depth ONNX and embedding tables for the customer demo."""
+"""Export the distilled M5-TTS-Lite Depth ONNX and VoiceClone embedding tables."""
 import argparse
 import json
 from pathlib import Path
 import sys
 
 import numpy as np
+from safetensors import safe_open
 import torch
-from safetensors.torch import load_file
 
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("upstream", type=Path)
-    cli.add_argument("teacher", type=Path, help="Original VoiceClone checkpoint directory used by Lite")
-    cli.add_argument("student", type=Path, help="Lite safetensors file")
+    cli.add_argument("checkpoint", type=Path, help="Official M5-TTS-50M-VoiceClone checkpoint directory")
+    cli.add_argument("lite_weights", type=Path, help="M5-TTS-Lite student safetensors")
     cli.add_argument("output", type=Path)
     args = cli.parse_args()
     sys.path[:0] = [str((args.upstream / "onnx").resolve()), str(args.upstream.resolve())]
@@ -23,10 +23,10 @@ def main():
     from m5.model.flavors import TransformerDecoder
 
     torch.set_num_threads(4)
-    model, tokenizer = load_checkpoint(args.teacher)
+    model, tokenizer = load_checkpoint(args.checkpoint)
     config = model.decoder.config
     if len(model.decoder.layers) != 5 or config.hidden_size != 512:
-        raise ValueError("Expected the original 5-layer M5 VoiceClone teacher")
+        raise ValueError("Expected the official 5-layer M5-TTS-50M-VoiceClone checkpoint")
     model.decoder = TransformerDecoder(
         num_layers=3, num_heads=config.num_attention_heads,
         num_kv_heads=config.num_key_value_heads, embed_dim=config.hidden_size,
@@ -34,9 +34,10 @@ def main():
         attn_dropout=config.attention_dropout, norm_eps=config.rms_norm_eps,
         rope_base=500_000, scale_factor=32.0, attention_type=model.args.attention_type,
     )
-    weights = load_file(str(args.student))
-    model.decoder.load_state_dict({k.removeprefix("decoder."): v for k, v in weights.items()
-                                   if k.startswith("decoder.")}, strict=True)
+    with safe_open(args.lite_weights, framework="pt", device="cpu") as weights:
+        decoder = {key.removeprefix("decoder."): weights.get_tensor(key)
+                   for key in weights.keys() if key.startswith("decoder.")}
+        model.decoder.load_state_dict(decoder, strict=True)
     args.output.mkdir(parents=True, exist_ok=False)
     with torch.inference_mode():
         example = (torch.zeros(1, 512), torch.ones(16, 1, 2051), torch.tensor([False]))
