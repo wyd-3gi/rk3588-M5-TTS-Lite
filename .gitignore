@@ -1,0 +1,17 @@
+/build/
+/assets/
+/sdk/
+/.venv-rknn/
+__pycache__/
+target/
+*.pyc
+*.rknn
+*.onnx
+*.onnx.data
+*.safetensors
+*.wav
+*.f32
+*.npz
+*.bin
+*.so
+*.whl
