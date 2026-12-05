@@ -16,3 +16,7 @@ target/
 *.so
 *.whl
 /rk3588-tts-benchmark-assets.tar.gz
+
+!/rknn-2.5.1/rknn_toolkit2-2.5.1-cp38-cp38-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+!/rknn-2.5.1/linux-aarch64/librknnrt.so
+!/rknn-2.5.1/arm64-v8a/librknnrt.so

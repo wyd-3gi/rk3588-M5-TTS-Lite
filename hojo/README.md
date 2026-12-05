@@ -8,7 +8,7 @@ FP16 模式使用 FP16 Backbone 投影。W4A8 使用校准后的 INT4 权重和�
 | --- | --- |
 | Hojo ONNX 模型 | [HojoAI/Hojo-TTS-Light，d9c02af](https://huggingface.co/HojoAI/Hojo-TTS-Light/tree/d9c02af95496b6363b44944326d71491ab8905b0) |
 | Hojo 预处理和参考音频 | [Hojo-TTS-Light-80M，3b89b23](https://github.com/HojoAI/Hojo-TTS-Light/tree/3b89b2391dfd3b03438e4fe6bc7d72c0f8b4f989/Hojo-TTS-Light-80M) |
-| RKNN Toolkit2 | 随源码提供的 2.5.1 Linux x86_64 Python 3.8 wheel |
+| RKNN Toolkit2 | 仓库 [rknn-2.5.1](../rknn-2.5.1/) 目录中的 Linux x86_64 Python 3.8 wheel |
 | Linux Runtime | `rknn-2.5.1/linux-aarch64/librknnrt.so` |
 
 按[主项目的环境准备步骤](../README.md#1-检查交付文件和环境)创建导出和转换环境。在主机的源码根目录下载固定版本。参考音频为上游的 `assets/zh1.wav`，验收文本见 [samples.json](samples.json)。

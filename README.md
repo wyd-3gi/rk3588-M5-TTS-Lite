@@ -6,14 +6,19 @@
 
 ## 1. 检查交付文件和环境
 
-交付包含本工程源码及配套的 `rknn-2.5.1/`。模型、量化权重、测试输入与评分模型由以下步骤下载或生成。
+克隆本仓库或在 GitHub 选择 **Code → Download ZIP**。源码和 [rknn-2.5.1](rknn-2.5.1/) 随仓库提供。模型、量化权重、测试输入与评分模型按后续步骤下载或生成。
+
+```bash
+git clone https://github.com/wyd-3gi/rk3588-M5-TTS-Lite-and-Hojo-TTS-80M.git
+cd rk3588-M5-TTS-Lite-and-Hojo-TTS-80M
+```
 
 | 文件 | 用途 |
 | --- | --- |
 | 工程根目录 | M5 导出脚本、板端 C 程序和 Backbone 构建源码 |
-| `rknn-2.5.1/*.whl` | Python 3.8 的 Linux x86_64 Toolkit wheel |
-| `rknn-2.5.1/linux-aarch64/librknnrt.so` | Linux AArch64 Runtime，M5 和 Hojo 共用 |
-| `rknn-2.5.1/arm64-v8a/librknnrt.so` | Android arm64-v8a Runtime，由 NDK r18b 按 API 24 构建 |
+| [Toolkit2 2.5.1 wheel](rknn-2.5.1/rknn_toolkit2-2.5.1-cp38-cp38-manylinux_2_17_x86_64.manylinux2014_x86_64.whl) | Python 3.8 的 Linux x86_64 Toolkit wheel |
+| [Linux Runtime](rknn-2.5.1/linux-aarch64/librknnrt.so) | Linux AArch64 Runtime，M5 和 Hojo 共用 |
+| [Android Runtime](rknn-2.5.1/arm64-v8a/librknnrt.so) | Android arm64-v8a Runtime，由 NDK r18b 按 API 24 构建 |
 
 源码导出需要 Git、Python 3.10、Python 3.8 及对应的 `venv` 模块。ONNX 模型在 CPU 上导出。板端需要 Linux AArch64、可访问的 RKNPU 设备，以及可安装构建依赖的环境。第一次部署需要下载模型和 Cargo 依赖，建议主机预留至少 8 GiB 磁盘空间，板端预留至少 3 GiB。完成编译和拷贝后，板端合成可离线运行，无需 Python。
 
