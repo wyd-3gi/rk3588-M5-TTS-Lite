@@ -284,7 +284,7 @@ CER 使用 Whisper base 中文转写，统一简繁并去除标点后计算。M5
 
 M5 的 Depth 和 Codec 保持 FP16。M5 W4A8 在 Backbone 中启用选定层的量化投影，完整版采用 G256 FFN 配置，裁剪版采用 G128 GPTQ down 投影配置。两种 Depth RKNN 由第 3–4 节生成。第 5 节的 `make backbone` 构建 FP16 runner，第 8.3 节生成 GPTQ 权重并构建 W4A8 runner。W4A8 runner 的源码增量位于 [M5 W4A8 补丁](tools/patches/m5-w4a8-runner.patch)，配合 Hojo 的分组 W4A8 原生后端。
 
-Hojo W4A8 使用分组 Backbone 投影，Attention、KV、输出头与流式 Decoder 保持 FP16。Hojo 的 FP16 和 W4A8 共用同一个启动脚本和 Decoder 帧桶。 [Hojo 部署指南](hojo/README.md)
+Hojo W4A8 使用分组 Backbone 投影，Attention、KV、输出头与流式 Decoder 保持 FP16。Hojo 的 FP16 和 W4A8 共用同一个启动脚本和 Decoder 帧桶。 [第 9 节](#9-hojo-tts-80m)
 
 ### 8.3 验收复现
 
@@ -302,7 +302,7 @@ cp samples.json "$BENCH/m5/texts.json"
     assets/backbone/model.safetensors build/export build/voice.npz "$BENCH/m5/lite/gptq-g128-d0.03"
 ```
 
-按 [Hojo 模型转换与量化](hojo/README.md#2-生成模型和校准输入)生成 `build/benchmark/hojo/`。完成后在主机执行以下命令，将 `BOARD` 改为板端实际账号和 IP。
+按[第 9.2 节](#92-导出-backbone音色和-rknn-decoder)和[第 9.3 节](#93-板端采集与-w4a8-量化)生成 `build/benchmark/hojo/`。完成后在主机执行以下命令，将 `BOARD` 改为板端实际账号和 IP。
 
 ```bash
 BOARD=user@192.0.2.10
@@ -361,4 +361,107 @@ cp downloads/Hojo-TTS-Light/Hojo-TTS-Light-80M/assets/zh1.wav "$EVAL/hojo-refere
 
 ## 9. Hojo-TTS-80M
 
-在工程根目录执行 `make hojo` 构建，板端通过 `hojo/run.sh` 的 `fp16` 或 `w4a8` 参数选择模式。模型来源、Decoder 转换和运行命令见 [Hojo 部署指南](hojo/README.md)。
+### 9.1 下载模型与准备环境
+
+FP16 模式使用 FP16 Backbone 投影。W4A8 使用校准后的 INT4 权重和动态 INT8 激活，down 投影按 K=512 分组。两种模式共用 FP16 Attention、KV、词表输出头和三核 RKNN Decoder。单 KV head 的 Backbone Attention 使用一核。
+
+| 资产 | 版本 |
+| --- | --- |
+| Hojo ONNX 模型 | [HojoAI/Hojo-TTS-Light，d9c02af](https://huggingface.co/HojoAI/Hojo-TTS-Light/tree/d9c02af95496b6363b44944326d71491ab8905b0) |
+| Hojo 预处理和参考音频 | [Hojo-TTS-Light-80M，3b89b23](https://github.com/HojoAI/Hojo-TTS-Light/tree/3b89b2391dfd3b03438e4fe6bc7d72c0f8b4f989/Hojo-TTS-Light-80M) |
+| RKNN Toolkit2 | 仓库 [rknn-2.5.1](rknn-2.5.1/) 目录中的 Linux x86_64 Python 3.8 wheel |
+| Linux Runtime | `rknn-2.5.1/linux-aarch64/librknnrt.so` |
+
+按[第 1 节的环境准备步骤](#1-检查交付文件和环境)创建导出和转换环境。在主机的源码根目录下载固定版本。参考音频为上游的 `assets/zh1.wav`，验收文本见 [Hojo 测试文本](hojo/samples.json)。
+
+```bash
+.venv-export/bin/python -m pip install 'librosa==0.9.1'
+git clone https://github.com/HojoAI/Hojo-TTS-Light.git downloads/Hojo-TTS-Light
+git -C downloads/Hojo-TTS-Light checkout 3b89b2391dfd3b03438e4fe6bc7d72c0f8b4f989
+.venv-export/bin/hf download HojoAI/Hojo-TTS-Light \
+    --revision d9c02af95496b6363b44944326d71491ab8905b0 --local-dir downloads/hojo-models \
+    config.json tokenizer.json tokenizer_config.json Hojo-TTS-Light-voice.npz \
+    Hojo-TTS-Light-llm.onnx Hojo-TTS-Light-encoder.onnx Hojo-TTS-Light-speaker.onnx \
+    Hojo-TTS-Light-decoder.onnx
+```
+
+### 9.2 导出 Backbone、音色和 RKNN Decoder
+
+在主机从公开 ONNX 还原 Backbone 权重，生成原生 FP16 容器、参考音色和四个测试输入。Decoder 转为七个 FP16 RKNN 静态帧桶。
+
+```bash
+MODEL=downloads/hojo-models
+UPSTREAM=downloads/Hojo-TTS-Light/Hojo-TTS-Light-80M
+ASSETS=build/benchmark/hojo
+mkdir -p "$ASSETS"
+
+.venv-export/bin/python hojo/tools/extract_qwen3.py "$MODEL" build/hojo-weights
+.venv-export/bin/python hojo/tools/export_native_lm.py build/hojo-weights "$ASSETS/lm-fp16-source.bin"
+.venv-export/bin/python hojo/tools/prepare_reference.py \
+    "$MODEL" "$UPSTREAM/onnx_model.py" "$UPSTREAM/assets/zh1.wav" "$ASSETS"
+
+for frames in 20 44 68 92 116 254 255; do
+  .venv-export/bin/python hojo/tools/prepare_decoder.py "$MODEL/Hojo-TTS-Light-decoder.onnx" \
+    "build/hojo-static/$frames/decoder.onnx" --upstream "$UPSTREAM/onnx_model.py" \
+    --tokens "$frames" --all-valid --simplify
+done
+.venv-export/bin/python hojo/tools/rewrite_decoder.py \
+    build/hojo-static build/hojo-onnx --tokens 20 44 68 92 116 254 255
+.venv-rknn/bin/python hojo/tools/convert_decoder.py \
+    build/hojo-onnx "$ASSETS/decoder" --tokens 20 44 68 92 116 254 255
+```
+
+### 9.3 板端采集与 W4A8 量化
+
+板端安装 C/C++ 编译器、CMake、`patch` 和 `libgomp1`。先在主机把源码、Linux Runtime 和模型上传到 RK3588。以下以 SSH 为例，`BOARD` 改为板端实际账号和 IP。
+
+```bash
+BOARD=user@192.0.2.10
+ssh "$BOARD" 'mkdir -p ~/rk3588-tts-bench/build/benchmark'
+scp -r Makefile include third_party hojo sdk "$BOARD:rk3588-tts-bench/"
+scp -r build/benchmark/hojo "$BOARD:rk3588-tts-bench/build/benchmark/"
+ssh "$BOARD"
+```
+
+在板端编译，并用 FP16 Backbone 采集短、中句的投影输入。FP16 模式可直接使用第 9.4 节的运行命令。
+
+```bash
+cd ~/rk3588-tts-bench
+make hojo
+export LD_LIBRARY_PATH="$PWD/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ASSETS=build/benchmark/hojo
+taskset -c 4-7 build/hojo/hojo_tts --capture \
+    "$ASSETS" build/hojo-calibration "$ASSETS/prompts/short.bin" "$ASSETS/prompts/medium.bin"
+```
+
+退出 SSH 后回到主机，用同一 `BOARD` 取回校准数据。生成 `g0/` 和 `g512/` 后，再上传到板端。
+
+```bash
+scp -r "$BOARD:rk3588-tts-bench/build/hojo-calibration" build/
+ASSETS=build/benchmark/hojo
+OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 .venv-export/bin/python hojo/tools/calibrate_weights.py \
+    "$ASSETS/lm-fp16-source.bin" build/hojo-calibration "$ASSETS"
+scp -r "$ASSETS/g0" "$ASSETS/g512" "$BOARD:rk3588-tts-bench/build/benchmark/hojo/"
+ssh "$BOARD"
+```
+
+自备文本可用 `hojo/tools/prepare_prompt.py --help` 查看参数。参考条件由 `prepare_reference.py` 生成 `voice-profile.npz`。短尾部若需要额外的精确帧桶，用第 9.2 节命令为报告的帧数导出并转换；三个脚本均支持指定帧数。
+
+### 9.4 板端运行
+
+在板端运行。模型、文本和音色来自第 9.2 节，W4A8 权重来自第 9.3 节。
+
+```bash
+cd ~/rk3588-tts-bench
+bash /userdata/scaling_frequency.sh -c rk3588
+export LD_LIBRARY_PATH="$PWD/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ASSETS=build/benchmark/hojo
+for mode in fp16 w4a8; do
+  taskset -c 4-7 ./hojo/run.sh "$mode" ./build/hojo/hojo_tts \
+    "$ASSETS" "$ASSETS/prompts/official.bin" "build/hojo/out/$mode" 3
+done
+```
+
+程序输出 24 kHz 单声道 float32 WAV、逐轮 PCM 和 JSON 计时。RTF 从缓存条件开始计到最后一块流式 PCM 写出，排除模型加载、主机前端和可选的整句对照。程序预热一轮，随后执行计时轮次。
+
+发布数据见[第 8 节](#8-rk3588-性能与精度)。短、中、长句的统一计时和 CAM++、CER 评分见[第 8.3 节](#83-验收复现)。
