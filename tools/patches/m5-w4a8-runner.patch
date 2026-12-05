@@ -1,0 +1,271 @@
+--- a/src/model/dense/backbone.rs
++++ b/src/model/dense/backbone.rs
+@@ -113,7 +113,46 @@
+             tensor.require_shape(&[h], name)?;
+             tensor.floats()
+         };
++        let group = std::env::var("M5_BACKBONE_W4_GROUP").ok()
++            .map(|value| value.parse::<usize>()).transpose()?;
++        let scope = std::env::var("M5_BACKBONE_W4_SCOPE").unwrap_or_else(|_| "ffn".into());
++        let layer_mask = std::env::var("M5_BACKBONE_W4_LAYERS").ok()
++            .map(|value| value.parse::<u64>()).transpose()?;
++        let prefill_fp16 = std::env::var("M5_BACKBONE_W4_PREFILL_FP16").as_deref() == Ok("1");
++        let scales: Option<std::collections::HashMap<String, Vec<f32>>> =
++            std::env::var_os("M5_BACKBONE_W4_SCALES").map(|path| {
++                Ok::<_, anyhow::Error>(serde_json::from_reader(std::fs::File::open(path)?)?)
++            }).transpose()?;
++        let calibration = std::env::var_os("M5_BACKBONE_W4_CALIBRATION").map(std::path::PathBuf::from);
++        if calibration.is_some() {
++            ensure!(scales.is_none() && scope == "down" && group.is_some(),
++                    "calibrated W4 codes require the Down scope without activation scales");
++        }
++        if scales.is_some() {
++            ensure!(scope == "down" && group.is_some(), "calibrated scales require the Down scope");
++        }
++        let selected = |name: &str| {
++            layer_mask.is_none_or(|mask| {
++                name.split('.').nth(2).and_then(|value| value.parse::<u32>().ok())
++                    .and_then(|index| 1_u64.checked_shl(index))
++                    .is_some_and(|bit| mask & bit != 0)
++            })
++        };
++        if let Some(mask) = layer_mask {
++            ensure!(group.is_some() && mask != 0 && mask.checked_shr(count as u32).unwrap_or(0) == 0,
++                    "invalid W4 layer mask");
++        }
++        if group.is_some() {
++            ensure!(quant.is_none(), "grouped W4 expects the FP16 Backbone checkpoint");
++            ensure!(matches!(scope.as_str(), "down" | "ffn" | "all"), "invalid W4 scope");
++        }
+         let project = |modules: Vec<(String, usize)>, k| {
++            if let Some(group) = group
++                && selected(&modules[0].0)
++                && (scope == "all" || (scope == "ffn" && modules[0].0.contains(".mlp.")))
++            {
++                return Projection::grouped(&backend, store, modules, k, group, prefill_fp16.then_some(&float));
++            }
+             if let Some(loader) = &quant {
+                 let count = modules
+                     .iter()
+@@ -130,6 +169,28 @@
+             Projection::floating_fused(&float, store, modules, k)
+         };
+         let linear = |name: &str, n, k| {
++            if let Some(group) = group
++                && selected(name)
++                && (scope == "all" || name.ends_with(".mlp.down_proj"))
++            {
++                let weight = store.get(&format!("{name}.weight"))?;
++                weight.require_shape(&[n,k], name)?;
++                let scale = scales.as_ref().map(|scales| {
++                    scales.get(name).map(Vec::as_slice)
++                        .with_context(|| format!("missing W4 activation scales for {name}"))
++                }).transpose()?;
++                let linear = if let Some(dir) = &calibration {
++                    crate::npu::GroupedLinear::load_calibrated(
++                        &backend, &dir.join(format!("{name}.w4")), k, n, group)?
++                } else {
++                    crate::npu::GroupedLinear::load_scaled(
++                        &backend, &weight.floats()?, k, n, group, scale)?
++                };
++
++                let prefill = prefill_fp16.then(|| Linear::floating(&float, store, name, n, k)
++                    .map(Box::new)).transpose()?;
++                return Ok(Linear::Grouped { linear, n, prefill });
++            }
+             if let Some(loader) = &quant
+                 && loader.quantized(name)
+             {
+--- a/src/model/projection.rs
++++ b/src/model/projection.rs
+@@ -13,6 +13,7 @@
+ /// floating auxiliary networks; neither path changes checkpoint quantization.
+ pub(crate) enum Linear {
+     Quantized(crate::npu::Linear),
++    Grouped { linear: crate::npu::GroupedLinear, n: usize, prefill: Option<Box<Linear>> },
+     Floating {
+         linear: FloatLinear,
+         n: usize,
+@@ -40,6 +41,7 @@
+     fn n(&self) -> usize {
+         match self {
+             Self::Quantized(l) => l.n(),
++            Self::Grouped { n, .. } => *n,
+             Self::Floating { n, .. } => *n,
+             Self::SplitK { n, .. } | Self::SplitN { n, .. } => *n,
+             Self::Host { weight, .. } => weight.shape[0],
+@@ -133,6 +135,8 @@
+     pub(crate) fn run(&self, input: &[f32], output: &mut [f32], rows: usize) -> Result<()> {
+         match self {
+             Self::Quantized(l) => l.run(input, output, rows),
++            Self::Grouped { prefill: Some(linear), .. } if rows > 1 => linear.run(input, output, rows),
++            Self::Grouped { linear, .. } => linear.run(input, output, rows),
+             Self::SplitN { parts, n } => {
+                 ensure!(
+                     output.len() == rows * n,
+@@ -204,6 +208,26 @@
+ }
+
+ impl Projection {
++    pub(crate) fn grouped(
++        backend: &Backend, store: &super::checkpoint::TensorStore,
++        modules: Vec<(String, usize)>, k: usize, group: usize,
++        prefill_backend: Option<&FloatBackend>,
++    ) -> Result<Self> {
++        let mut weight = Vec::new();
++        for (name, n) in &modules {
++            let tensor = store.get(&format!("{name}.weight"))?;
++            tensor.require_shape(&[*n, k], name)?;
++            weight.extend(tensor.floats()?);
++        }
++        let n = weight.len() / k;
++        let linear = crate::npu::GroupedLinear::load(backend, &weight, k, n, group)?;
++        let prefill = prefill_backend.map(|backend| {
++            backend.load(&weight, &vec![0.; n], k, n)
++                .map(|linear| Box::new(Linear::Floating { linear, n }))
++        }).transpose()?;
++        Ok(Self { parts: vec![(Linear::Grouped { linear, n, prefill }, 0)], width: n })
++    }
++
+     pub(crate) fn floating(
+         backend: &FloatBackend,
+         store: &super::checkpoint::TensorStore,
+--- a/src/npu.rs
++++ b/src/npu.rs
+@@ -28,6 +28,8 @@
+ mod gated_delta;
+ pub use gated_delta::GatedDelta;
+ mod floating;
++mod grouped_linear;
++pub(crate) use grouped_linear::GroupedLinear;
+ pub use floating::{FloatBackend, FloatLinear};
+ #[allow(
+     dead_code,
+--- /dev/null
++++ b/src/npu/grouped_linear.rs
+@@ -0,0 +1,125 @@
++use super::*;
++use anyhow::Context;
++use std::collections::BTreeMap;
++
++/// Embedding Backbone projection that uses the shared Hojo W4A8 native ABI.
++pub(crate) struct GroupedLinear {
++    workspaces: Mutex<BTreeMap<usize, Handle<rk_npu_w4a8_workspace>>>,
++    weights: Handle<rk_npu_w4a8_weights>,
++    backend: Backend,
++    k: usize,
++    n: usize,
++    group: usize,
++    input_scale: Option<Vec<f32>>,
++}
++
++impl GroupedLinear {
++    pub(crate) fn load(
++        backend: &Backend, weight: &[f32], k: usize, n: usize, group: usize,
++    ) -> Result<Self> {
++        Self::load_scaled(backend, weight, k, n, group, None)
++    }
++
++    pub(crate) fn load_scaled(
++        backend: &Backend, weight: &[f32], k: usize, n: usize, group: usize,
++        scale: Option<&[f32]>,
++    ) -> Result<Self> {
++        let input_scale = scale.map(|scale| {
++            ensure!(scale.len() == k && scale.iter().all(|x| x.is_finite() && (0.25..=4.).contains(x)),
++                "invalid W4 activation scales");
++            Ok::<Vec<f32>, anyhow::Error>(scale.iter().map(|x| x.recip()).collect())
++        }).transpose()?;
++        ensure!(group >= 32 && group <= k && group.is_multiple_of(32), "invalid W4 group");
++        ensure!(k.checked_mul(n) == Some(weight.len()) && n > 0 &&
++                k <= i32::MAX as usize && n <= i32::MAX as usize, "invalid weight shape");
++        let scaled;
++        let weight = if let Some(scale) = scale {
++            scaled = weight.iter().enumerate().map(|(i, w)| w * scale[i % k]).collect::<Vec<_>>();
++            &scaled
++        } else {
++            weight
++        };
++        let mut codes = vec![0; k * n];
++        let mut scales = vec![1.; k.div_ceil(group) * n];
++        for (channel, row) in weight.chunks_exact(k).enumerate() {
++            for (g, values) in row.chunks(group).enumerate() {
++                ensure!(values.iter().all(|x| x.is_finite()), "invalid W4 weight");
++                let maximum = values.iter().fold(0.0_f32, |m, x| m.max(x.abs()));
++                let scale = if maximum == 0. { 1. } else { maximum / 7. };
++                scales[g * n + channel] = scale;
++                for (i, x) in values.iter().enumerate() {
++                    codes[(g * group + i) * n + channel] =
++                        (x / scale).round().clamp(-7., 7.) as i8;
++                }
++            }
++        }
++        Self::from_codes(backend, k, n, group, &codes, &scales, input_scale)
++    }
++
++    pub(crate) fn load_calibrated(
++        backend: &Backend, path: &std::path::Path, k: usize, n: usize, group: usize,
++    ) -> Result<Self> {
++        let bytes = std::fs::read(path)?;
++        let header: Vec<u32> = bytes.get(..12).context("truncated W4 header")?
++            .chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().unwrap())).collect();
++        ensure!(header.as_slice() == [k as u32, n as u32, group as u32] &&
++            group >= 32 && group <= k && group.is_multiple_of(32), "W4 calibration shape mismatch");
++        let weight_end = 12 + k * n;
++        ensure!(bytes.len() == weight_end + k.div_ceil(group) * n * 4, "W4 calibration size mismatch");
++        let codes: Vec<i8> = bytes[12..weight_end].iter().map(|x| *x as i8).collect();
++        let scales: Vec<f32> = bytes[weight_end..].chunks_exact(4)
++            .map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
++        ensure!(codes.iter().all(|x| (-7..=7).contains(x)) &&
++            scales.iter().all(|x| x.is_finite() && *x > 0.), "invalid W4 calibration values");
++        Self::from_codes(backend, k, n, group, &codes, &scales, None)
++    }
++
++    fn from_codes(
++        backend: &Backend, k: usize, n: usize, group: usize, codes: &[i8], scales: &[f32],
++        input_scale: Option<Vec<f32>>,
++    ) -> Result<Self> {
++        let device = backend.0.lock().unwrap();
++        let weights = Handle::new(unsafe {
++            rk_npu_w4a8_group_weights_create(device.domain.raw, k as i32, n as i32,
++                group as i32, codes.as_ptr(), scales.as_ptr())
++        }, rk_npu_w4a8_weights_free, "certified grouped W4 weights")?;
++        Ok(Self { workspaces: Mutex::new(BTreeMap::new()), weights, backend: backend.clone(), k, n, group, input_scale })
++    }
++
++    pub(crate) fn run(&self, input: &[f32], output: &mut [f32], rows: usize) -> Result<()> {
++        ensure!(rows > 0 && rows <= i32::MAX as usize &&
++                rows.checked_mul(self.k) == Some(input.len()) &&
++                rows.checked_mul(self.n) == Some(output.len()), "invalid activation shape");
++        let mut ws = self.workspaces.lock().unwrap();
++        if rows != 1 && !ws.contains_key(&rows) {
++            ws.retain(|&m, _| m == 1);
++        }
++        if let std::collections::btree_map::Entry::Vacant(slot) = ws.entry(rows) {
++            let device = self.backend.0.lock().unwrap();
++            let mut cfg = rk_npu_w4a8_config::default();
++            unsafe { rk_npu_w4a8_config_init(&mut cfg, rows as i32, self.n as i32, self.k as i32); }
++            cfg.m_tile = rows.min(32) as i32;
++            cfg.k_tile = self.group as i32;
++            cfg.npu_core_mask = device.options.npu_mask;
++            cfg.n_tile = (self.n.div_ceil(cfg.npu_core_mask.count_ones() as usize).div_ceil(64) * 64) as i32;
++            cfg.cpu_threads = device.options.threads as i32;
++            cfg.pipeline = RK_NPU_W4A8_CHAIN as i32;
++            slot.insert(Handle::new(unsafe {
++                rk_npu_w4a8_group_workspace_create(device.domain.raw, &cfg)
++            }, rk_npu_w4a8_workspace_free, "grouped W4 workspace")?);
++        }
++        let scaled;
++        let input = if let Some(scale) = &self.input_scale {
++            scaled = input.chunks_exact(self.k)
++                .flat_map(|row| row.iter().zip(scale).map(|(x, scale)| x * scale))
++                .collect::<Vec<_>>();
++            &scaled
++        } else {
++            input
++        };
++        check(unsafe {
++            rk_npu_w4a8_run_f32(ws[&rows].raw, self.weights.raw,
++                input.as_ptr(), output.as_mut_ptr(), ptr::null_mut())
++        }, "grouped W4A8 projection")
++    }
++}

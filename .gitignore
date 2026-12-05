@@ -15,3 +15,4 @@ target/
 *.bin
 *.so
 *.whl
+/rk3588-tts-benchmark-assets.tar.gz

@@ -1,0 +1,342 @@
+--- a/include/rk_npu_w4a8.h
++++ b/include/rk_npu_w4a8.h
+@@ -114,6 +114,17 @@
+ rk_npu_w4a8_weights *rk_npu_w4a8_weights_create(rk_npu_iommu_domain *domain,
+                                                 const rk_npu_i4_weight_config *cfg, const int8_t *B,
+                                                 const float *w_scale);
++/* Experimental grouped symmetric W4 weights. group_size is a multiple of 32,
++ * at most 2048, and is exactly the safe packed K tile. group_scales is
++ * [ceil(K/group_size),N], positive finite FP32. Codes are compact [K,N].
++ * Uses ordinary FP32 run with CPU reduction/CHAIN; FP16, SwiGLU/FFN fused
++ * epilogues and NPU reduction are rejected before submit. Activation A8 uses
++ * one full-row scale; group outputs are dequantized then summed in K order.
++ * The legacy factory and its numerical path are unchanged. */
++rk_npu_w4a8_weights* rk_npu_w4a8_group_weights_create(
++    rk_npu_iommu_domain* domain, int K, int N, int group_size,
++    const int8_t* B_rowmajor, const float* group_scales);
++
+ void rk_npu_w4a8_weights_free(rk_npu_w4a8_weights *weights);
+ int rk_npu_w4a8_weights_query(const rk_npu_w4a8_weights *weights, rk_npu_w4a8_weight_info *info);
+ rk_npu_w4a8_workspace *rk_npu_w4a8_workspace_create(rk_npu_iommu_domain *domain,
+@@ -124,6 +135,16 @@
+  * NULL options selects the legacy native/CPU policy. */
+ rk_npu_w4a8_workspace *rk_npu_w4a8_workspace_create_ex(rk_npu_iommu_domain *domain,
+     const rk_npu_w4a8_config *cfg, const rk_npu_w4a8_options *options);
++/* Grouped weights + per-token/per-K-tile dynamic A8. Same one-submit CHAIN.
++ * cfg.k_tile is the weight group size. FP32 CPU reduction only. */
++rk_npu_w4a8_workspace* rk_npu_w4a8_group_workspace_create(
++    rk_npu_iommu_domain* domain,const rk_npu_w4a8_config* cfg);
++/* Opt-in grouped A8 with native/panel8 input; CPU reduction only. */
++rk_npu_w4a8_workspace* rk_npu_w4a8_group_workspace_create_ex(
++    rk_npu_iommu_domain*,const rk_npu_w4a8_config*,const rk_npu_w4a8_options*);
++int rk_npu_w4a8_group_memory_query(const rk_npu_w4a8_config* cfg,
++    rk_npu_w4a8_memory_info* out);
++
+ void rk_npu_w4a8_workspace_free(rk_npu_w4a8_workspace *workspace);
+
+ /* Blocking, non-reentrant (BUSY on concurrent use). A/C compact row-major,
+--- a/src/rk_npu_w4a8.cpp
++++ b/src/rk_npu_w4a8.cpp
+@@ -20,6 +20,8 @@
+     rknpu2_matmul_open::detail::I4Weights packed;
+     std::vector<float> scales;
+     std::vector<int32_t> correction;
++    std::vector<float> group_scales;
++    std::vector<int32_t> group_correction;
+     rk_npu_w4a8_weight_info info{};
+     rknpu2_matmul_open::w4_tune::Profile profile;
+ };
+@@ -37,6 +39,7 @@
+     rknpu2_matmul_open::detail::W4A8NpuReduce reducer;
+     rknpu2_matmul_open::detail::I4InputLayout layout = rknpu2_matmul_open::detail::I4InputLayout::Native;
+     bool npu_reduce = false;
++    bool group_activation = false;
+ };
+
+ namespace {
+@@ -100,6 +103,9 @@
+         bool swiglu = false, bool collect = false,
+         const rk_npu_w4a8_workspace *scale_source = nullptr) {
+     const auto &c = ws->config;
++    if(ws->group_activation && weights->group_scales.empty())return RK_NPU_ERR_PARAM;
++    if(!weights->group_scales.empty() && (half || swiglu || collect || scale_source || ws->npu_reduce))
++        return RK_NPU_ERR_PARAM;
+     RK_NPU_TRACE_EVENT("rknpu", "w4a8.run", "M", c.M, "K", c.K, "N", c.N,
+         "m_tile", c.m_tile, "k_tile", c.k_tile, "n_tile", c.n_tile,
+         "pipeline", c.pipeline, "cpu_threads", c.cpu_threads,
+@@ -116,15 +122,24 @@
+     int rc = RK_NPU_OK;
+     if (!scale_source) {
+         RK_NPU_TRACE_EVENT("rknpu.detail", "w4a8.activation_scan", "M", c.M, "K", c.K);
++        if(ws->group_activation)
++            rc=rknpu2_matmul_open::detail::w4a8_group_scales(static_cast<const float*>(A),c.M,c.K,c.k_tile,c.cpu_threads,ws->scales.data(),ws->inverse.data());
++        else
+         rc = rknpu2_matmul_open::detail::w4a8_scales(A, half, c.M, c.K, c.cpu_threads, ws->scales.data(), ws->inverse.data());
+         t.activation_scan_us = elapsed(start);
+     }
+     if (!rc) {
+         rknpu2_matmul_open::detail::W4A8Input input{A, half, c.M, c.K, scales, inverse, c.cpu_threads, ws->layout};
++        if(ws->group_activation) {input.scale_groups=(c.K+c.k_tile-1)/c.k_tile;input.group_size=c.k_tile;}
+         rknpu2_matmul_open::detail::W4A8Reduction reduction{ws->accumulator.data(), weights->correction.data(),
+                                        scales, weights->scales.data(), C, half,
+                                        swiglu ? &ws->swiglu_pairs : nullptr,
+                                        collect ? ws->row_maxima.data() : nullptr, c.M + 16};
++        if(!weights->group_scales.empty()) {
++            reduction.group_a_scale=ws->group_activation?scales:nullptr;
++            reduction.group_w_scale=weights->group_scales.data();
++            reduction.group_correction=weights->group_correction.data();
++        }
+         if (collect) std::fill(ws->row_maxima.begin(), ws->row_maxima.end(), 0u);
+         rk_npu_i4_timings inner{};
+         if(ws->chain) rc=ws->chain->run(weights->packed,input,reduction,inner);
+@@ -356,6 +371,8 @@
+     const rk_npu_w4a8_weights *down_weights, const float *A, float *middle,
+     float *C, rk_npu_w4a8_ffn_timings *metrics) {
+     if (metrics) *metrics = {};
++    if((gate_up_weights && !gate_up_weights->group_scales.empty()) ||
++       (down_weights && !down_weights->group_scales.empty()))return RK_NPU_ERR_PARAM;
+     if (gate_up == down || middle == C || A == C)
+         return RK_NPU_ERR_PARAM;
+     int rc = validate(gate_up, gate_up_weights, A, middle, true);
+@@ -378,3 +395,51 @@
+     if (metrics) *metrics = t;
+     return rc;
+ }
++
++extern "C" rk_npu_w4a8_weights* rk_npu_w4a8_group_weights_create(
++    rk_npu_iommu_domain* domain,int K,int N,int group_size,
++    const int8_t* B,const float* group_scales) {
++    if(!domain || !B || !group_scales || !valid_shape(K,N) || group_size<32 ||
++       group_size>2048 || group_size>K || group_size%32) return nullptr;
++    const int groups=(K+group_size-1)/group_size;
++    for(size_t i=0;i<size_t(groups)*N;++i)
++        if(!std::isfinite(group_scales[i]) || group_scales[i]<=0)return nullptr;
++    rk_npu_i4_weight_config cfg{K,N,group_size};
++    std::unique_ptr<rk_npu_w4a8_weights> weights(rk_npu_w4a8_weights_create(domain,&cfg,B,group_scales));
++    if(!weights || weights->info.bound_relaxed || weights->info.config.k_tile!=group_size)return nullptr;
++    try {
++        weights->group_scales.assign(group_scales,group_scales+size_t(groups)*N);
++        weights->group_correction.assign(size_t(groups)*N,0);
++        for(int k=0;k<K;++k)for(int n=0;n<N;++n)
++            weights->group_correction[size_t(k/group_size)*N+n]+=8*int(B[size_t(k)*N+n]);
++        return weights.release();
++    } catch(...) {return nullptr;}
++}
++
++extern "C" int rk_npu_w4a8_group_memory_query(const rk_npu_w4a8_config* cfg,rk_npu_w4a8_memory_info* out) {
++    if(!cfg || !out || cfg->k_tile<32 || cfg->k_tile>cfg->K || cfg->k_tile%32)return RK_NPU_ERR_PARAM;
++    int rc=rk_npu_w4a8_memory_query(cfg,out);if(rc)return rc;
++    const uint64_t groups=(cfg->K+cfg->k_tile-1)/cfg->k_tile;
++    out->cpu_scratch_bytes+=uint64_t(cfg->M)*(groups-1)*sizeof(float)*2;
++    out->weight_metadata_bytes+=groups*cfg->N*(sizeof(float)+sizeof(int32_t));
++    return RK_NPU_OK;
++}
++extern "C" rk_npu_w4a8_workspace* rk_npu_w4a8_group_workspace_create(
++    rk_npu_iommu_domain* domain,const rk_npu_w4a8_config* cfg) {
++    rk_npu_w4a8_memory_info info{};
++    if(rk_npu_w4a8_group_memory_query(cfg,&info))return nullptr;
++    std::unique_ptr<rk_npu_w4a8_workspace> ws(rk_npu_w4a8_workspace_create(domain,cfg));
++    if(!ws)return nullptr;
++    try {
++        const size_t groups=(cfg->K+cfg->k_tile-1)/cfg->k_tile;
++        ws->scales.resize(size_t(cfg->M)*groups);ws->inverse.resize(size_t(cfg->M)*groups);
++        ws->group_activation=true;return ws.release();
++    }catch(...){return nullptr;}
++}
++
++extern "C" rk_npu_w4a8_workspace* rk_npu_w4a8_group_workspace_create_ex(
++ rk_npu_iommu_domain* domain,const rk_npu_w4a8_config* cfg,const rk_npu_w4a8_options* opt){
++ if(!cfg || cfg->k_tile<32 || cfg->k_tile>cfg->K || cfg->k_tile%32 || (opt && opt->reduce_backend!=RK_NPU_W4A8_REDUCE_CPU))return nullptr;
++ std::unique_ptr<rk_npu_w4a8_workspace>ws(rk_npu_w4a8_workspace_create_ex(domain,cfg,opt));if(!ws)return nullptr;
++ try{size_t groups=(cfg->K+cfg->k_tile-1)/cfg->k_tile;ws->scales.resize(size_t(cfg->M)*groups);ws->inverse.resize(size_t(cfg->M)*groups);ws->group_activation=true;return ws.release();}catch(...){return nullptr;}
++}
+--- a/src/rk_npu_w4a8_chain.cpp
++++ b/src/rk_npu_w4a8_chain.cpp
+@@ -109,7 +109,10 @@
+     times.sync_us+=elapsed(begin);if(rc)return rc;
+     begin=Clock::now();
+     { RK_NPU_TRACE_EVENT("rknpu.detail", "w4a8.chain_pack");
+-    std::memset(p.input.mem.vaddr,0,size_t(uint64_t(p.cfg.M)*align_up(p.cfg.K,32)/2));
++    // For one logical row, the packer writes both complete physical rows,
++    // including any trailing K padding in every wave.
++    if (p.cfg.M != 2)
++        std::memset(p.input.mem.vaddr,0,size_t(uint64_t(p.cfg.M)*align_up(p.cfg.K,32)/2));
+     for(const auto& w:p.waves)for(int m0=0;!rc && m0<p.cfg.M;) {
+         const int rows=i4_m_rows(p.cfg.M-m0,p.cfg.m_tile,p.layout);
+         rk_npu_i4_input_tile tile{m0,rows,w.k0,w.k,w.pk,
+--- a/src/rk_npu_w4a8_cpu.h
++++ b/src/rk_npu_w4a8_cpu.h
+@@ -10,6 +10,8 @@
+     const float *inverse = nullptr;
+     int threads = 1; // private producer owns parallelism; public callback stays serial
+     I4InputLayout layout = I4InputLayout::Native;
++    int scale_groups = 1;
++    int group_size = 0;
+ };
+ // Paired native N32 blocks, prepared once for a workspace's fixed geometry.
+ struct W4A8SwiGLUPair {
+@@ -28,7 +30,11 @@
+     const std::vector<W4A8SwiGLUPair> *swiglu_pairs = nullptr;
+     uint32_t *row_maxima = nullptr; // private [cpu_threads, row_maxima_stride]
+     int row_maxima_stride = 0;
++    const float* group_w_scale = nullptr; // [wave,N], experimental CPU reduction
++    const float* group_a_scale = nullptr; // [M,waves], optional
++    const int32_t* group_correction = nullptr; // [wave,N], 8*sum(group weights)
+ };
++int w4a8_group_scales(const float* A,int M,int K,int group_size,int threads,float* scales,float* inverse);
+ int w4a8_scales(const void *A, bool half, int M, int K, int threads, float *scales, float *inverse);
+ int w4a8_pack(void *user, const rk_npu_i4_input_tile *tile);
+ int w4a8_reduce(void *user, const I4Plan &plan, int wave, const int16_t *partial);
+--- a/src/rk_npu_w4a8_output.cpp
++++ b/src/rk_npu_w4a8_output.cpp
+@@ -185,6 +185,54 @@
+     return pairs;
+ }
+
++// Each physical K wave is one independently scaled weight group. The
++// two signed I4 activation rows still reconstruct A8 exactly. CPU work is
++// channel/row partitioned; waves execute in order after the single PC chain.
++static int reduce_group_tiles(const W4A8Reduction& state,const rk_npu_i4_config& cfg,
++    const std::vector<I4Tile>& tiles,int wave,const int16_t* src) {
++    if(state.half || state.swiglu_pairs || state.row_maxima || !state.group_correction)
++        return RK_NPU_ERR_PARAM;
++    const float* scales=state.group_w_scale+size_t(wave)*cfg.N;
++    const int32_t* correction=state.group_correction+size_t(wave)*cfg.N;
++    auto* output=static_cast<float*>(state.output);
++    const auto reduce_tile = [&](int ti) {
++        const auto& t=tiles[ti];const int rows=t.m/2;
++        const auto* partial=src+t.output_offset/2;
++        for(int nb=0;nb<t.logical_n;nb+=8)for(int row=0;row<rows;++row) {
++            const size_t index=(size_t(nb/8)*rows+row)*8;
++            const auto* high=partial+index*2;const auto* low=high+8;
++            const int m=t.m0/2+row,n=t.n0+nb,count=std::min(8,t.logical_n-nb);
++            float* out=output+size_t(m)*cfg.N+n;
++            const int groups=(cfg.K+cfg.k_tile-1)/cfg.k_tile;
++            const float activation_scale=state.group_a_scale?state.group_a_scale[size_t(m)*groups+wave]:state.a_scale[m];
++#if defined(__aarch64__)
++            if(count==8) {
++                const auto h=vld1q_s16(high),l=vld1q_s16(low);
++                auto v0=vaddw_s16(vmlal_n_s16(vld1q_s32(correction+n),vget_low_s16(h),16),vget_low_s16(l));
++                auto v1=vaddw_s16(vmlal_n_s16(vld1q_s32(correction+n+4),vget_high_s16(h),16),vget_high_s16(l));
++                auto a=vdupq_n_f32(activation_scale);
++                auto y0=vmulq_f32(vmulq_f32(vcvtq_f32_s32(v0),a),vld1q_f32(scales+n));
++                auto y1=vmulq_f32(vmulq_f32(vcvtq_f32_s32(v1),a),vld1q_f32(scales+n+4));
++                if(wave) {y0=vaddq_f32(y0,vld1q_f32(out));y1=vaddq_f32(y1,vld1q_f32(out+4));}
++                vst1q_f32(out,y0);vst1q_f32(out+4,y1);continue;
++            }
++#endif
++            for(int j=0;j<count;++j) {
++                const int32_t value=correction[n+j]+16*int32_t(high[j])+int32_t(low[j]);
++                const float y=(float(value)*activation_scale)*scales[n+j];
++                out[j]=wave?out[j]+y:y;
++            }
++        }
++    };
++    if (cfg.cpu_threads > 1 && int64_t(cfg.M/2)*cfg.N >= 8192) {
++        #pragma omp parallel for num_threads(cfg.cpu_threads) schedule(static)
++        for(int ti=0;ti<int(tiles.size());++ti) reduce_tile(ti);
++    } else {
++        for(int ti=0;ti<int(tiles.size());++ti) reduce_tile(ti);
++    }
++    return RK_NPU_OK;
++}
++
+ int w4a8_reduce_tiles(const W4A8Reduction &state, const rk_npu_i4_config &cfg,
+                       const std::vector<I4Tile> &tiles, int wave, int waves, const int16_t *src) {
+     if (!src || !state.accumulator || !state.correction || !state.a_scale || !state.w_scale ||
+@@ -193,6 +241,8 @@
+     for (const auto &t : tiles)
+         if (t.m0 % 2 || t.m <= 0 || t.m % 2)
+             return RK_NPU_ERR_PARAM;
++    if(state.group_w_scale)
++        return reduce_group_tiles(state,cfg,tiles,wave,src);
+     if (wave + 1 == waves) {
+         if (state.swiglu_pairs) {
+             if (state.half || cfg.N % 64) return RK_NPU_ERR_PARAM;
+--- a/src/rk_npu_w4a8_quant.cpp
++++ b/src/rk_npu_w4a8_quant.cpp
+@@ -91,14 +91,14 @@
+     // The executor has already zeroed the buffer; the standalone helper also
+     // defines padding, without clearing the full buffer a second time.
+     const int blocks = (t.rows + 7) / 8;
+-#pragma omp parallel for num_threads(input.threads) schedule(static) \
+-    if(input.threads > 1 && blocks > 1 && int64_t(t.rows) * t.padded_k >= 8192)
+-    for (int block = 0; block < blocks; ++block) {
++    const auto pack_block = [&](int block) {
+       const int r0 = block * 8, rend = std::min(r0 + 8, t.rows);
+       for (int kb = 0; kb < t.padded_k; kb += 32) {
+         const int valid = std::min(32, std::max(0, t.k - kb));
+         for (int r = r0; r < rend; r += 2) {
+             const int m = (t.m0 + r) / 2;
++            const size_t si=input.scale_groups>1?size_t(m)*input.scale_groups+t.k0/input.group_size:size_t(m);
++            const float inv=input.inverse[si];
+             const T *src = A + size_t(m) * input.K + t.k0 + kb;
+             auto *high = input.layout == I4InputLayout::Panel8 && t.rows >= 8
+                 ? t.dst + size_t(r / 8) * 4 * t.padded_k + (size_t(kb / 32) * 8 + r % 8) * 16
+@@ -111,14 +111,14 @@
+             int j = 0;
+ #if defined(__aarch64__)
+             for (; j + 16 <= valid; j += 16) {
+-                const auto q = vreinterpretq_u8_s8(quant16(src + j, input.inverse[m]));
++                const auto q = vreinterpretq_u8_s8(quant16(src + j, inv));
+                 pack16(vshrq_n_u8(q, 4), high + j / 2);
+                 pack16(veorq_u8(vandq_u8(q, vdupq_n_u8(15)), vdupq_n_u8(8)), low + j / 2);
+             }
+ #endif
+             for (; j < valid; ++j) {
+                 const int code = int(std::max(
+-                    -127.0f, std::min(127.0f, std::round(value(src[j]) * input.inverse[m]))));
++                    -127.0f, std::min(127.0f, std::round(value(src[j]) * inv))));
+                 const uint8_t q = uint8_t(code), h = q >> 4, l = (q & 15) ^ 8;
+                 if (j & 1) {
+                     high[j / 2] |= h;
+@@ -130,10 +130,49 @@
+             }
+         }
+       }
++    };
++    if (input.threads > 1 && blocks > 1 && int64_t(t.rows) * t.padded_k >= 8192) {
++        #pragma omp parallel for num_threads(input.threads) schedule(static)
++        for (int block = 0; block < blocks; ++block) pack_block(block);
++    } else {
++        for (int block = 0; block < blocks; ++block) pack_block(block);
+     }
+     return RK_NPU_OK;
+ }
+ } // namespace
++
++int w4a8_group_scales(const float* A,int M,int K,int G,int threads,float* scales,float* inverse) {
++    if(!A || !scales || !inverse || M<1 || K<1 || G<1)return RK_NPU_ERR_PARAM;
++    const int groups=(K+G-1)/G;int bad=0;
++    const auto scan_row = [&](int m) {
++      int bad=0;
++      for(int g=0;g<groups;++g) {
++        const int begin=g*G,end=std::min(K,begin+G);const float* row=A+size_t(m)*K;
++        float maximum=0;int k=begin;
++#if defined(__aarch64__)
++        auto mx=vdupq_n_f32(0);auto invalid=vdupq_n_u32(0);
++        for(;k+4<=end;k+=4) {
++            auto x=vld1q_f32(row+k);
++            auto bits=vandq_u32(vreinterpretq_u32_f32(x),vdupq_n_u32(0x7fffffff));
++            invalid=vorrq_u32(invalid,vcgeq_u32(bits,vdupq_n_u32(0x7f800000)));
++            mx=vmaxq_f32(mx,vabsq_f32(x));
++        }
++        if(vmaxvq_u32(invalid))bad=1;maximum=vmaxvq_f32(mx);
++#endif
++        for(;k<end;++k) {if(!std::isfinite(row[k]))bad=1;maximum=std::max(maximum,std::fabs(row[k]));}
++        float scale=maximum==0?1.f:std::max(maximum/127.f,FLT_MIN);
++        scales[size_t(m)*groups+g]=scale;inverse[size_t(m)*groups+g]=1.f/scale;
++      }
++      return bad;
++    };
++    if (threads > 1 && int64_t(M)*K >= 8192) {
++        #pragma omp parallel for num_threads(threads) reduction(|:bad)
++        for(int m=0;m<M;++m) bad|=scan_row(m);
++    } else {
++        for(int m=0;m<M;++m) bad|=scan_row(m);
++    }
++    return bad?RK_NPU_ERR_PARAM:RK_NPU_OK;
++}
+
+ int w4a8_scales(const void *A, bool half, int M, int K, int threads, float *scales,
+                 float *inverse) {

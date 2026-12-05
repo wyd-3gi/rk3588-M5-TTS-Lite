@@ -1,31 +1,31 @@
-# M5-TTS-Lite for RK3588
+# RK3588 M5-TTS 与 Hojo-TTS-80M
 
-面向 Linux AArch64 的固定音色合成 Demo。使用 ZY-2012 公开蒸馏的三层 Lite Depth、ASLP-lab VoiceClone 的 Backbone 和官方 Codec。动态 FP16 Backbone 使用 open_rknpu2_lm_infer，Depth 和四帧流式 Codec 各使用一个 FP16 RKNN。三个模块串行，各自使用 NPU 三核。板端入口是 C 程序，接收已归一化的中文文本，输出 24 kHz 单声道 PCM16 WAV。
+适用于 RK3588 Linux AArch64。M5 验收覆盖五层 Depth 的 VoiceClone 完整版与三层 Depth 的 Lite 裁剪版。Hojo-TTS-80M 提供 FP16 和 W4A8 流式推理。两套 Demo 共用交付版 Linux Runtime，输出 24 kHz 单声道 WAV。
+
+复测全部六种配置，从[验收复现](#83-验收复现)开始。第 1–7 节介绍 M5 Lite FP16 的模型转换、构建和运行，第 9 节介绍 Hojo 部署。
 
 ## 1. 检查交付文件和环境
 
-将以下两个交付文件放在主机的同一个目录。
+交付包含本工程源码及配套的 `rknn-2.5.1/`。模型、量化权重、测试输入与评分模型由以下步骤下载或生成。
 
 | 文件 | 用途 |
 | --- | --- |
-| `rk3588-M5-TTS-Lite` | Demo 源码，包含导出脚本、板端 C 程序和 Backbone 构建源码 |
-| `rknn-2.5.1.zip` | 包含 Python 3.8 的 Linux x86_64 Toolkit wheel，以及 Linux AArch64 和 Android arm64-v8a 的 Runtime |
+| 工程根目录 | M5 导出脚本、板端 C 程序和 Backbone 构建源码 |
+| `rknn-2.5.1/*.whl` | Python 3.8 的 Linux x86_64 Toolkit wheel |
+| `rknn-2.5.1/linux-aarch64/librknnrt.so` | Linux AArch64 Runtime，M5 和 Hojo 共用 |
+| `rknn-2.5.1/arm64-v8a/librknnrt.so` | Android arm64-v8a Runtime，由 NDK r18b 按 API 24 构建 |
 
-主机需要 Git、`unzip`、Python 3.10、Python 3.8 及两个版本的 `venv` 模块。onnx模型导出走 CPU。板端需要 Linux AArch64、可访问的 RKNPU 设备，以及可安装构建依赖的环境。第一次部署需要下载模型和 Cargo 依赖，建议主机预留至少 8 GiB 磁盘空间，板端预留至少 3 GiB。完成编译和拷贝后，板端合成可离线运行，无需 Python。
+源码导出需要 Git、Python 3.10、Python 3.8 及对应的 `venv` 模块。ONNX 模型在 CPU 上导出。板端需要 Linux AArch64、可访问的 RKNPU 设备，以及可安装构建依赖的环境。第一次部署需要下载模型和 Cargo 依赖，建议主机预留至少 8 GiB 磁盘空间，板端预留至少 3 GiB。完成编译和拷贝后，板端合成可离线运行，无需 Python。
 
-以下命令在**主机**执行。从存放交付文件的目录开始。
+以下命令在**主机**的工程根目录执行。
 
 ```bash
 uname -m                       # 应输出 x86_64
 python3.10 --version
 python3.8 --version
 
-tar -xzf rk3588-M5-TTS-Lite.tar.gz
-cd rk3588-M5-TTS-Lite
-
-mkdir -p downloads assets build/rknn-2.5.1 sdk/lib
-unzip -o ../rknn-2.5.1.zip -d build/rknn-2.5.1
-cp build/rknn-2.5.1/linux-aarch64/librknnrt.so sdk/lib/
+mkdir -p downloads assets sdk/lib
+cp rknn-2.5.1/linux-aarch64/librknnrt.so sdk/lib/
 python3.10 -m venv .venv-export
 python3.8 -m venv .venv-rknn
 
@@ -39,11 +39,11 @@ python3.8 -m venv .venv-rknn
 
 .venv-rknn/bin/python -m pip install 'pip<25.1'
 .venv-rknn/bin/python -m pip install \
-    build/rknn-2.5.1/rknn_toolkit2-2.5.1-cp38-cp38-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+    rknn-2.5.1/rknn_toolkit2-2.5.1-cp38-cp38-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 .venv-rknn/bin/python -c 'from importlib.metadata import version; from rknn.api import RKNN; print(version("rknn-toolkit2"))'
 ```
 
-最后一条命令应打印 `2.5.1`。如果已经拿到 Demo 源码目录，直接从其根目录开始，并按压缩包实际位置调整 `unzip` 的输入路径。包内 `arm64-v8a/librknnrt.so` 用于 Android 集成，本指南的 Linux 板端步骤使用 `linux-aarch64/librknnrt.so`。后续主机命令都在 Demo 根目录执行。
+最后一条命令应打印 `2.5.1`。后续命令均在 Demo 根目录执行。
 
 ## 2. 在主机下载源码和原始权重
 
@@ -82,17 +82,20 @@ ls -lh downloads/voiceclone/{config.json,conditioning.json,model.safetensors} \
 
 ```bash
 .venv-export/bin/python tools/export_models.py \
-    downloads/M5-TTS downloads/voiceclone downloads/lite/pytorch/model.safetensors build/export
+    downloads/M5-TTS downloads/voiceclone downloads/lite/pytorch/model.safetensors build/export \
+    --full-depth build/depth_full.onnx
 .venv-export/bin/python tools/export_open_backbone.py \
     downloads/M5-TTS downloads/voiceclone assets/backbone
 
 .venv-export/bin/python tools/prepare_depth_rknn.py \
     build/export/depth_lite.onnx build/depth_frame.onnx
+.venv-export/bin/python tools/prepare_depth_rknn.py \
+    build/depth_full.onnx build/depth_full_frame.onnx
 .venv-export/bin/python tools/export_static_codec.py \
     downloads/codec/codec_decoder_cached.onnx build/codec
 
 ls -lh assets/backbone/{config.json,model.safetensors} \
-    build/depth_frame.onnx build/codec/{codec_phase.onnx,rope.npz}
+    build/{depth_frame.onnx,depth_full_frame.onnx} build/codec/{codec_phase.onnx,rope.npz}
 ```
 
 `build/export/` 保存中间 ONNX 和 embedding 表，`assets/backbone/` 是板端直接加载的权重。两个导出脚本要求各自的输出目录尚不存在。需要重新导出时，先将旧的 `build/export/` 和 `assets/backbone/` 移到其他位置，再执行对应命令。
@@ -110,6 +113,7 @@ ls -lh assets/backbone/{config.json,model.safetensors} \
     build/export build/codec/rope.npz build/voice.npz assets --seed 42
 
 .venv-rknn/bin/python tools/convert_rknn.py depth build/depth_frame.onnx assets/depth_frame.rknn
+.venv-rknn/bin/python tools/convert_rknn.py depth build/depth_full_frame.onnx build/depth_full_frame.rknn
 .venv-rknn/bin/python tools/convert_rknn.py codec build/codec/codec_phase.onnx assets/codec_phase.rknn
 
 ls -lh assets/{depth_frame.rknn,codec_phase.rknn,voice.bin,tokenizer.json,\
@@ -170,7 +174,7 @@ cd "$HOME/rk3588-M5-TTS-Lite"
 file sdk/lib/librknnrt.so       # 应显示 ELF 64-bit、ARM aarch64
 
 sudo apt-get update
-sudo apt-get install -y build-essential cmake libclang-dev libgomp1 pkg-config curl file
+sudo apt-get install -y build-essential cmake libclang-dev libgomp1 pkg-config curl file patch python3 util-linux
 ```
 
 通过 [Rust 官方安装说明](https://rust-lang.org/tools/install/) 安装 rustup。初始化后在板端执行以下步骤，第一次编译 `make backbone` 需要连接 Cargo 依赖源。
@@ -240,6 +244,8 @@ taskset -c 4-7 ./build/m5_tts assets "$RUNNER" assets/voices/speaker_b.bin \
 | Backbone 无法打开 NPU | 检查板端 RKNPU 驱动和 `/dev/dri/renderD*`，确认当前运行账号有访问权限 |
 | 音色包无效、读音异常或过早截断 | 检查参考 WAV 和逐字稿是否对应，将文本中的数字、缩写等预先改写为期望读法，并用短句重试。Backbone 上下文上限为 2,048 行，包含提示与生成余量 |
 
+如遇到软件问题，可通过 Redmine 向 Rockchip 提交。
+
 ## 7. Backbone 来源
 
 
@@ -250,75 +256,104 @@ taskset -c 4-7 ./build/m5_tts assets "$RUNNER" assets/voices/speaker_b.bin \
 - [随源码附带的许可证](third_party/open_rknpu2_lm_infer/LICENSE)
 - [原生算子库第三方声明](third_party/open_rknpu2_lm_infer/native/rk_npu_matmul/THIRD_PARTY_NOTICES.md)
 
-## 8. RK3588 性能复测
+## 8. RK3588 性能与精度
 
-### 8.1 模型导出与检查
+### 8.1 同文本验收
 
-本轮从第 2 节固定的发布版本取出三层 Depth 参数，并与本次导出使用的缓存逐字节核对。主机使用 Python 3.10、PyTorch 2.8.0 CPU 和 ONNX 1.18.0 重新导出模型，在 Conda `rk2` 的 Python 3.8 环境中使用与交付包一致的 Toolkit 2.5.1 转换。新导出的 Lite ONNX 与之前验收的 Lite ONNX 逐字节一致。另用六组真实 hidden 回放，ONNX 适配前后的码本和 embedding 均逐字节一致。
+六种配置都用“今天的天气很好，我们沿着河边慢慢走，看看桥上的风景。”作为同文本样本。主机用交付的 Toolkit 2.5.1 wheel 转换模型，板端使用 `rknn-2.5.1/linux-aarch64/librknnrt.so`。单请求执行，CPU 绑核 4–7，大核频率为 2,352 MHz，NPU 为 1,000 MHz，DDR 为 2,112 MHz。耗时和 RTF 均取三轮中位数。
 
-| 转换产物 | 大小 |
-| --- | ---: |
-| `depth_frame.rknn` | 129.09 MiB |
-| `codec_phase.rknn` | 231.73 MiB |
+| 模型 | 精度 | 首段 PCM | 合成耗时 | 同文本 RTF | CAM++ 音色余弦 | Whisper CER | 短句 RTF | 中句 RTF | 长句 RTF |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| M5 VoiceClone 完整版（五层 Depth） | FP16 | 281 ms | 4.684 s | 0.839 | 0.5848 | 0%（0/23） | 0.892 | 0.839 | 0.824 |
+| M5 VoiceClone 完整版（五层 Depth） | W4A8 | 281 ms | 4.670 s | 0.837 | 0.5794 | 0%（0/23） | 0.868 | 0.837 | 0.819 |
+| M5 Lite 裁剪版（三层 Depth） | FP16 | 184 ms | 1.997 s | 0.534 | 0.4837 | 4.35%（1/23） | 0.583 | 0.534 | 0.518 |
+| M5 Lite 裁剪版（三层 Depth） | W4A8 | 183 ms | 2.129 s | 0.535 | 0.4553 | 0%（0/23） | 0.561 | 0.535 | 0.515 |
+| Hojo-TTS-80M | FP16 | 477.52 ms | 2.660 s | 0.5216 | 0.9048 | 0%（0/23） | 0.5674 | 0.5512 | 0.5095 |
+| Hojo-TTS-80M | W4A8 | 362.90 ms | 1.775 s | 0.3495 | 0.9173 | 0%（0/23） | 0.3849 | 0.3701 | 0.3413 |
 
-### 8.2 板端测试条件
+首段 PCM、合成耗时、同文本 RTF、CAM++ 和 CER 对应同文本样本。右侧三列分别列出各自短句、中句和长句的 RTF 中位数。M5 的中句就是同文本样本，Hojo 的中句是另一条测试文本。RTF 按实际音频时长计算。M5 计时从提示准备完成到合成结束，Hojo 从缓存条件开始计到最后一块流式 PCM。两者的计时均排除模型加载和主机前端。
 
-使用 `linux-aarch64/librknnrt.so`，定频后通过 `taskset -c 4-7` 绑大核。板端回读 NPU 为 1,000 MHz，DDR 为 2,112 MHz，两组大核分别为 2,352 MHz 和 2,256 MHz。三个模块串行，各用 NPU 三核。使用第 4 节的默认音色和 seed 42，按 [samples.json](samples.json) 的短、中、长句各重复合成三轮。
+CER 使用 Whisper base 中文转写，统一简繁并去除标点后计算。M5 使用默认音色，Hojo 使用官方中文示例 A。CAM++ 与各自参考音频比较，适合同一模型系列内的精度对照。第 8.3 节提供板端计时和主机音频评分命令。参考音色由主机重新编码，浮点舍入可能使 PCM 和 CAM++ 末位有差异。
 
-三层和五层测试使用同一套 Backbone 权重、参考音色、采样噪声和 Codec 输入格式。本次生成的 Backbone、音色包及采样噪声与五层复测所用文件逐字节一致。
+### 8.2 精度配置
 
-### 8.3 程序内合成耗时
+M5 的 Depth 和 Codec 保持 FP16。M5 W4A8 在 Backbone 中启用选定层的量化投影，完整版采用 G256 FFN 配置，裁剪版采用 G128 GPTQ down 投影配置。两种 Depth RKNN 由第 3–4 节生成。第 5 节的 `make backbone` 构建 FP16 runner，第 8.3 节生成 GPTQ 权重并构建 W4A8 runner。W4A8 runner 的源码增量位于 [M5 W4A8 补丁](tools/patches/m5-w4a8-runner.patch)，配合 Hojo 的分组 W4A8 原生后端。
 
-| 样本 | WAV 时长 | 三轮合成耗时 | 合成耗时中位数 | RTF 中位数 | 首段 PCM 中位数 |
-| --- | ---: | --- | ---: | ---: | ---: |
-| 短句 | 1.900 s | 1.104 / 1.103 / 1.104 s | 1.104 s | 0.581 | 182 ms |
-| 中句 | 3.740 s | 1.985 / 1.978 / 1.979 s | 1.979 s | 0.529 | 183 ms |
-| 长句 | 12.540 s | 6.438 / 6.424 / 6.420 s | 6.424 s | 0.512 | 195 ms |
+Hojo W4A8 使用分组 Backbone 投影，Attention、KV、输出头与流式 Decoder 保持 FP16。Hojo 的 FP16 和 W4A8 共用同一个启动脚本和 Decoder 帧桶。 [Hojo 部署指南](hojo/README.md)
 
-| 样本 | Backbone 中位数 | Depth 中位数 | Codec 中位数 |
-| --- | ---: | ---: | ---: |
-| 短句 | 0.110 s | 0.564 s | 0.430 s |
-| 中句 | 0.189 s | 1.068 s | 0.722 s |
-| 长句 | 0.575 s | 3.462 s | 2.387 s |
+### 8.3 验收复现
 
-三组样本共九轮均到达 `eos=1`，合成阶段 RTF 均低于 1。长句的 Depth 约占合成时间的 54%。计时从提示准备完成后开始，模型加载、分词、参考状态预热和 WAV 写盘在计时之外。
+在 Linux 主机完成第 1–4 节。再执行以下命令，组装 M5 测试目录并从公开权重重新生成 Lite 的 G128 GPTQ 权重。
 
-### 8.4 与五层 VoiceClone 复测对照
+```bash
+BENCH=build/benchmark
+mkdir -p "$BENCH"/m5/{shared,full,lite}
+cp -a assets/backbone "$BENCH/m5/shared/"
+cp assets/{codec_phase.rknn,codec_rope.f32,log_noise.f32,text_embeddings.f32,tokenizer.json,voice.bin} "$BENCH/m5/shared/"
+cp assets/depth_frame.rknn "$BENCH/m5/lite/depth_frame.rknn"
+cp build/depth_full_frame.rknn "$BENCH/m5/full/depth_frame.rknn"
+cp samples.json "$BENCH/m5/texts.json"
+.venv-export/bin/python tools/calibrate_m5_w4a8.py downloads/M5-TTS \
+    assets/backbone/model.safetensors build/export build/voice.npz "$BENCH/m5/lite/gptq-g128-d0.03"
+```
 
-五层数据来自先前用同版 Toolkit、Runtime、CPU 绑核和默认音色的复测。本轮按第 3 节导出三层 Lite Depth。两档 RTF 按各自生成的实际 WAV 时长计算。
+按 [Hojo 模型转换与量化](hojo/README.md#2-生成模型和校准输入)生成 `build/benchmark/hojo/`。完成后在主机执行以下命令，将 `BOARD` 改为板端实际账号和 IP。
 
-| 样本 | 五层 VoiceClone 音频 / 合成 | 五层 VoiceClone RTF | 三层 Lite 音频 / 合成 | 三层 Lite RTF |
-| --- | --- | ---: | --- | ---: |
-| 短句 | 2.060 / 1.818 s | 0.883 | 1.900 / 1.104 s | 0.581 |
-| 中句 | 5.580 / 4.630 s | 0.830 | 3.740 / 1.979 s | 0.529 |
-| 长句 | 15.340 / 12.489 s | 0.814 | 12.540 / 6.424 s | 0.512 |
+```bash
+BOARD=user@192.0.2.10
+ssh "$BOARD" 'mkdir -p ~/rk3588-tts-bench/build'
+scp -r Makefile include src third_party tools hojo sdk "$BOARD:rk3588-tts-bench/"
+scp -r build/benchmark "$BOARD:rk3588-tts-bench/build/"
+ssh "$BOARD"
+```
 
-长句合成少用 6.065 秒，其中 Depth 少用 5.411 秒。根据 WAV 样本数，Depth 调用由 194 次降至 159 次，均包含 EOS 判定。平均单次 Depth 从约 45.7 ms 降至 21.8 ms。两档合成的帧数和输出音频时长也有差异。
+板端安装 `python3`、`patch` 和 `util-linux`，构建依赖沿用第 5 节。确认配套 Linux Runtime 已放到 `sdk/lib/`。
 
-### 8.5 每句独立启动进程的耗时
+```bash
+cd ~/rk3588-tts-bench
+make
+make backbone
+make backbone-w4a8
 
-沿用第 8.2 节的设置，每条样本独立启动 C 程序三次，每个进程只合成一轮。板端从启动可执行文件计时到进程退出，包含模型加载、分词、参考预热、写 WAV 和清理。测试沿用系统文件缓存。RTF 使用该次输出 WAV 的实际时长。
+BENCH=build/benchmark
+mkdir -p "$BENCH/bin/hojo"
+cp build/m5_tts "$BENCH/bin/"
+cp third_party/open_rknpu2_lm_infer/target/release/examples/embedding_backbone "$BENCH/bin/m5-backbone-fp16"
+cp build/m5-w4a8/release/examples/embedding_backbone "$BENCH/bin/m5-backbone-w4a8"
+cp build/hojo/{hojo_tts,librk_npu_matmul.so} "$BENCH/bin/hojo/"
 
-| 样本 | 进程总耗时中位数 | 进程级 RTF 中位数 | 程序内计时区间之外的耗时中位数 |
-| --- | ---: | ---: | ---: |
-| 短句 | 3.268 s | 1.720 | 2.170 s |
-| 中句 | 4.138 s | 1.107 | 2.157 s |
-| 长句 | 8.607 s | 0.686 | 2.162 s |
+bash /userdata/scaling_frequency.sh -c rk3588
+cat /sys/devices/system/cpu/cpufreq/policy{4,6}/scaling_cur_freq
+cat /sys/class/devfreq/*{npu,dmc}/cur_freq
+python3 tools/reproduce_benchmark.py run "$BENCH" sdk/lib/librknnrt.so results
+```
 
-九次输出均与第 8.3 节对应的 WAV 逐字节一致。每句重新启动时，短句和中句的进程级 RTF 高于 1，长句仍快于实时。
+脚本默认各跑三轮，生成逐轮日志、WAV 和 `results/timings.json`。M5 的 `medium` 和 Hojo 的 `official` 对应发布表的同文本成绩，短、中、长句对应 `short`、`medium`、`long`。可用 `--family m5` 或 `--family hojo` 单独测一个系列，同时指定独立结果目录。
 
-### 8.6 输出核对
+将板端的 `results/` 拷回主机源码目录。主机需要 FFmpeg。在主机下载公开评分模型并计算精度。
 
-三个 WAV 均为 24 kHz、单声道 PCM16，样本数与程序报告的音频时长相符，未检出满幅削波。使用相同的默认参考 WAV 计算 CAMPPlus 音色余弦，用离线 Paraformer 转写计算去标点后的字错率。
+```bash
+python3.10 -m venv .venv-eval
+.venv-eval/bin/python -m pip install \
+    'torch==2.8.0' 'torchaudio==2.8.0' --index-url https://download.pytorch.org/whl/cpu
+.venv-eval/bin/python -m pip install \
+    'numpy==1.26.4' 'librosa==0.9.1' 'soundfile==0.12.1' \
+    'funasr==1.0.30' 'openai-whisper==20231117' 'opencc-python-reimplemented==0.1.7'
 
-| 样本 | Lite ASR 字错数 | Lite ASR 字错率 | Lite 音色余弦 | 五层音色余弦 |
-| --- | ---: | ---: | ---: | ---: |
-| 短句 | 0 / 10 | 0% | 0.550 | 0.615 |
-| 中句 | 0 / 23 | 0% | 0.515 | 0.632 |
-| 长句 | 3 / 67 | 4.48% | 0.489 | 0.556 |
+EVAL=build/benchmark/evaluation
+mkdir -p "$EVAL"
+.venv-export/bin/hf download funasr/campplus \
+    config.yaml configuration.json campplus_cn_common.bin \
+    --revision e4b6ede7ce16997aff4ae69fbca1f0175e2afede --local-dir "$EVAL/campplus"
+.venv-eval/bin/python -c 'import whisper; whisper.load_model("base", device="cpu", download_root="build/whisper")'
+cp build/whisper/base.pt "$EVAL/whisper-base.pt"
+cp downloads/M5-TTS/assets/aslp_default_voice.wav "$EVAL/m5-reference.wav"
+cp downloads/Hojo-TTS-Light/Hojo-TTS-Light-80M/assets/zh1.wav "$EVAL/hojo-reference.wav"
+.venv-eval/bin/python tools/reproduce_benchmark.py score build/benchmark results
+```
 
-本次三个 WAV 与此前同一音色、同一种子的三层 Lite 验收 WAV 逐字节一致。与五层 VoiceClone 的 ASR 转写也一致，长句 ASR 将“刚停”转写为“缸亭”，将“面包香”转写为“面包箱”。三处均为同音字，未检出增字或漏字。Lite 的三个样本音色余弦均低于五层版，中句差值最大，约 0.117。音色余弦为自动指标，主观自然度需通过试听判断。
+`results/results.json` 汇总计时、CAM++、Whisper 转写、字错数和 CER。实际 RTF 受板级驱动、频率、编译器和温度影响。
 
-### 8.7 问题反馈
+## 9. Hojo-TTS-80M
 
-如有疑问或遇到 Bug，可通过 Redmine 向 Rockchip 提交问题。
+在工程根目录执行 `make hojo` 构建，板端通过 `hojo/run.sh` 的 `fp16` 或 `w4a8` 参数选择模式。模型来源、Decoder 转换和运行命令见 [Hojo 部署指南](hojo/README.md)。

@@ -16,6 +16,7 @@ def main():
     cli.add_argument("checkpoint", type=Path, help="Official M5-TTS-50M-VoiceClone checkpoint directory")
     cli.add_argument("lite_weights", type=Path, help="M5-TTS-Lite student safetensors")
     cli.add_argument("output", type=Path)
+    cli.add_argument("--full-depth", type=Path, help="Also export the original five-layer Depth ONNX")
     args = cli.parse_args()
     sys.path[:0] = [str((args.upstream / "onnx").resolve()), str(args.upstream.resolve())]
     from checkpoint import load_checkpoint
@@ -27,6 +28,12 @@ def main():
     config = model.decoder.config
     if len(model.decoder.layers) != 5 or config.hidden_size != 512:
         raise ValueError("Expected the official 5-layer M5-TTS-50M-VoiceClone checkpoint")
+    example = (torch.zeros(1, 512), torch.ones(16, 1, 2051), torch.tensor([False]))
+    if args.full_depth:
+        args.full_depth.parent.mkdir(parents=True, exist_ok=True)
+        with torch.inference_mode():
+            export_graph(DepthFrame(model.float().eval()).eval(), example, args.full_depth,
+                         ["hidden", "noise", "allow_eos"], ["codes", "next_hidden"], {})
     model.decoder = TransformerDecoder(
         num_layers=3, num_heads=config.num_attention_heads,
         num_kv_heads=config.num_key_value_heads, embed_dim=config.hidden_size,
@@ -40,7 +47,6 @@ def main():
         model.decoder.load_state_dict(decoder, strict=True)
     args.output.mkdir(parents=True, exist_ok=False)
     with torch.inference_mode():
-        example = (torch.zeros(1, 512), torch.ones(16, 1, 2051), torch.tensor([False]))
         export_graph(DepthFrame(model.eval()).eval(), example, args.output / "depth_lite.onnx",
                      ["hidden", "noise", "allow_eos"], ["codes", "next_hidden"], {})
         np.save(args.output / "text_embeddings.npy", model.text_embeddings.weight.detach().numpy())
